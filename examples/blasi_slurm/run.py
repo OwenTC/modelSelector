@@ -117,7 +117,7 @@ def parse_args():
     parser.add_argument("--check-inputs", action="store_true")
     parser.add_argument("--supermodel", default="1" * 32,
                         help="32 binary digits (optionally prefixed with M_)")
-    parser.add_argument("--n-starts", type=int, default=200)
+    parser.add_argument("--n-starts", type=int, default=20)
     parser.add_argument("--workers", type=int, default=int(os.getenv("SLURM_CPUS_PER_TASK", "1")))
     parser.add_argument("--seed", type=int, default=2024)
     parser.add_argument("--saliency", choices=("hessian", "coefficient"), default="hessian")
