@@ -10,10 +10,31 @@ python -m pip install -e . matplotlib reportlab
 
 ```bash
 python -m examples.synthetic_search.benchmark plan runs/synthetic-search
-sbatch --array=0-191%32 examples/synthetic_search/benchmark.sbatch runs/synthetic-search
+sbatch --array=0-287%32 examples/synthetic_search/benchmark.sbatch runs/synthetic-search
 ```
 
-Use the array bounds printed by `plan` if you change the settings. The default plan has 192 tasks. Each task runs all 15 methods on one dataset and writes one result file atomically. You can resubmit missing tasks or the whole array. Workers skip completed cases. Set `PYTHON` to the path of a cluster Python environment if it differs from the `python` on your path. Supply any account, partition, and time overrides required by your site to `sbatch`.
+Use the array bounds printed by `plan` if you change the settings. The default plan has 288 tasks and runs all 15 methods. Each task runs the selected methods on one dataset and writes one result file atomically. You can resubmit missing tasks or the whole array. Workers skip completed cases. Set `PYTHON` to the path of a cluster Python environment if it differs from the `python` on your path. Supply any account, partition, and time overrides required by your site to `sbatch`.
+
+## Use all even support sizes
+
+```bash
+python -m examples.synthetic_search.benchmark plan runs/synthetic-even \
+    --features 8 16 32 --even-supports
+```
+
+The planner pairs each feature count with its own support sizes. The 8-feature cases use 2 through 8, the 16-feature cases use 2 through 16, and the 32-feature cases use 2 through 32, all in steps of two. With the default SNRs and replicates this produces 896 cases (`0-895`). Use `--support` to supply an explicit list shared by every feature count.
+
+## Select methods
+
+```bash
+python -m examples.synthetic_search.benchmark plan runs/synthetic-selected \
+    --methods B-off B-reverse N-reverse
+sbatch --array=0-287%32 examples/synthetic_search/benchmark.sbatch runs/synthetic-selected
+```
+
+Each task runs exactly the methods listed. Method selection sets the work inside a task, so the array still has one task per dataset. Use a new run directory when changing the method list of an existing plan. The report uses `backward-only` as the reference if included and otherwise uses the first listed method.
+
+## Generate the report
 
 After the tasks complete, generate the plots, report, and CSV.
 
@@ -35,7 +56,7 @@ OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 \
 python -m examples.synthetic_search.report runs/synthetic-local
 ```
 
-`plan --help` lists the controls for candidate counts, support sizes, signal-to-noise ratios, replicates, sample size, root seed, saliency, and exhaustive verification. Each individual search keeps an explicit set of pending masks, so candidate counts have exponential memory and time costs.
+`plan --help` lists the controls for candidate counts, support sizes, signal-to-noise ratios, replicates, sample size, root seed, saliency, and exhaustive verification. Each search stores one bit per candidate. At 32 features the bitmap alone takes 512 MiB per array task, plus cached fits and Python overhead. Total search time can still grow exponentially when few candidates are pruned.
 
 ## What is compared
 

@@ -89,8 +89,8 @@ def _get_n_parameters_to_delete(criterion_best: float,
     # AIC_c
     elif isinstance(criterion, AIC_c):
 
-        # reverse for loop from n_params_candidate to 0, and check if the inequality still holds.
-        for n_params_sub in range(n_params_candidate, 0, -1):
+        # Stop at the first size that could beat the incumbent, including zero.
+        for n_params_sub in range(n_params_candidate, -1, -1):
             if (criterion_candidate - criterion_best)/(2*n_data) < \
                     n_params_candidate/(n_data - n_params_candidate - 1) - n_params_sub/(n_data - n_params_sub - 1):
                 return n_params_candidate - n_params_sub - 1

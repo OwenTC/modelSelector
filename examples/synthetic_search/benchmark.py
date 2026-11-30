@@ -16,6 +16,7 @@ import numpy as np
 
 from modelSelector.criterion import AIC_c
 from modelSelector.model import LinearRegressionModel
+from modelSelector.selection_aglorithm.jumping_backwards_exhaustive_search import _CandidateSpace
 
 
 DESIGNS = ("identifiable", "pairwise-sums")
@@ -37,6 +38,7 @@ for backward, pruning in product((True, False), ("off", "reverse", "saliency", "
         name = f"{'B' if backward else 'N'}-{pruning}"
         METHODS.append(Method(name + ("-larger" if larger_only else ""), backward,
                               pruning=pruning, larger_only=larger_only))
+METHODS_BY_NAME = {method.name: method for method in METHODS}
 
 
 def size(mask: int) -> int:
@@ -88,7 +90,6 @@ class Calibrations:
         self.n, self.p = x.shape
         self.full = (1 << self.p) - 1
         self.bits = tuple(1 << index for index in reversed(range(self.p)))
-        self.order = sorted(range(self.full + 1), key=lambda mask: (size(mask), mask), reverse=True)
         self.criterion = AIC_c()
         self.penalties = [self.criterion(SimpleNamespace(nll=0.0, n_params=k, n_data=self.n))
                           for k in range(self.p + 1)]
@@ -117,7 +118,7 @@ class Search:
     def __init__(self, calibrations: Calibrations, method: Method):
         self.calibrations = calibrations
         self.method = method
-        self.pending = set(calibrations.order)
+        self.pending = _CandidateSpace(calibrations.p)
         self.fitted: dict[int, Fit] = {}
         self.depth: Counter[int] = Counter()
         self.counts: Counter[str] = Counter()
@@ -130,12 +131,18 @@ class Search:
 
     def exclude(self, mask: int) -> None:
         count = size(mask)
-        bits = self.fitted[mask].ranking
-        for dropped in range(self.depth[mask] + 1, count + 1):
+        previous = depth = self.depth[mask]
+        for dropped in range(previous + 1, count + 1):
             if not self.excludes_size(mask, count - dropped):
                 break
-            self.pending.difference_update(mask ^ sum(removed) for removed in combinations(bits, dropped))
-            self.depth[mask] = dropped
+            depth = dropped
+        if depth == previous:
+            return
+        self.depth[mask] = depth
+        if mask == self.calibrations.full:
+            self.pending.max_size = count - depth - 1
+        else:
+            self.pending.exclude_submodels(mask, previous, depth)
 
     def fit(self, mask: int, phase: str) -> None:
         fit = self.calibrations[mask]
@@ -149,22 +156,14 @@ class Search:
         else:
             self.exclude(mask)
 
-    def has_pending_submodel(self, mask: int) -> bool:
-        if 0 in self.pending:
-            return True
-        subset = (mask - 1) & mask
-        while subset:
-            if subset in self.pending:
-                return True
-            subset = (subset - 1) & mask
-        return False
-
     def forward_prune(self, current: int) -> None:
         full = self.calibrations.full
         target_size = size(current)
         if current == full or (self.method.larger_only and target_size <= size(self.best)):
             return
         if self.method.pruning == "one-step":
+            if not self.pending.has_pending_submodels(full):
+                return
             for bit in self.calibrations.bits:
                 extension = current | bit
                 if extension not in self.fitted:
@@ -181,7 +180,7 @@ class Search:
         for bit in local + other:
             extension |= bit
             if extension not in self.fitted:
-                if not self.has_pending_submodel(extension):
+                if not self.pending.has_pending_submodels(extension):
                     continue
                 self.fit(extension, "forward_pruning")
             if not self.excludes_size(extension, target_size):
@@ -190,8 +189,8 @@ class Search:
     def run(self) -> dict:
         current = self.calibrations.full
         self.fit(current, "initial")
-        remaining = iter(self.calibrations.order)
-        while self.pending:
+        remaining = self.pending.remaining()
+        while True:
             children = []
             if self.method.backward:
                 children = [current ^ bit for bit in self.fitted[current].ranking
@@ -204,13 +203,16 @@ class Search:
                     prefix |= bit
                     if prefix in self.pending:
                         self.fit(prefix, "forward_search")
-            if self.method.pruning != "off" and self.pending:
+            if self.method.pruning != "off":
                 self.forward_prune(current)
             if children:
                 current = min(children, key=lambda mask: (self.fitted[mask].score, mask))
-            elif self.pending:
-                current = next(mask for mask in remaining if mask in self.pending)
-                self.fit(current, "exhaustive")
+                continue
+            next_mask = next(remaining, None)
+            if next_mask is None:
+                break
+            current = next_mask
+            self.fit(current, "exhaustive")
         return {
             "method": self.method.name,
             "fits": len(self.fitted),
@@ -238,18 +240,25 @@ def plan(args: argparse.Namespace) -> None:
         raise ValueError("Use a nonnegative seed and verification limit, and at least one replicate")
     if min(args.features) < 3 or max(args.features) + 1 >= args.observations:
         raise ValueError("Each feature count must be at least 3 and below observations minus one")
-    if min(args.support) < 1 or max(args.support) > min(args.features):
+    if not args.even_supports and (min(args.support) < 1 or max(args.support) > min(args.features)):
         raise ValueError("Support sizes must be positive and fit every feature count")
     if any(not math.isfinite(snr) or snr <= 0 for snr in args.snr):
         raise ValueError("SNR values must be positive and finite")
     cases = []
-    for design, features, support, snr, replicate in product(
-        DESIGNS, sorted(set(args.features)), sorted(set(args.support)), sorted(set(args.snr)), range(args.replicates)
+    support_sizes = sorted(set(args.support))
+    feature_support = (
+        (features, support)
+        for features in sorted(set(args.features))
+        for support in (range(2, features + 1, 2) if args.even_supports else support_sizes)
+    )
+    for design, (features, support), snr, replicate in product(
+        DESIGNS, feature_support, sorted(set(args.snr)), range(args.replicates)
     ):
         cases.append(dict(index=len(cases), design=design, features=features, support=support, snr=snr,
                           observations=args.observations, seed=args.seed, replicate=replicate,
                           verify=features <= args.verify_up_to, saliency=args.saliency))
-    manifest = {"version": 1, "methods": [asdict(method) for method in METHODS], "cases": cases}
+    methods = [METHODS_BY_NAME[name] for name in dict.fromkeys(args.methods)] if args.methods else METHODS
+    manifest = {"version": 1, "methods": [asdict(method) for method in methods], "cases": cases}
     args.directory.mkdir(parents=True, exist_ok=True)
     (args.directory / "cases").mkdir(exist_ok=True)
     path = args.directory / "plan.json"
@@ -301,7 +310,13 @@ def main() -> None:
     create = commands.add_parser("plan", help="write the experiment plan")
     create.add_argument("directory", type=Path)
     create.add_argument("--features", nargs="+", type=int, default=[8, 12, 16])
-    create.add_argument("--support", nargs="+", type=int, default=[2, 4, 6])
+    support = create.add_mutually_exclusive_group()
+    support.add_argument("--support", nargs="+", type=int, default=[2, 4, 6],
+                         help="explicit support sizes to use for every feature count (default: 2 4 6)")
+    support.add_argument("--even-supports", action="store_true",
+                         help="use every positive even support size up to each feature count")
+    create.add_argument("--methods", nargs="+", choices=tuple(METHODS_BY_NAME), metavar="METHOD",
+                        help="run only the listed methods (default: all methods)")
     create.add_argument("--snr", nargs="+", type=float, default=[5, 30])
     create.add_argument("--replicates", type=int, default=8)
     create.add_argument("--observations", type=int, default=100)

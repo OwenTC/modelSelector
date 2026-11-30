@@ -31,9 +31,10 @@ INK = "#142b38"
 MUTED = "#49636e"
 
 
-def load_results(directory: Path) -> tuple[dict, list[dict]]:
+def load_results(directory: Path) -> tuple[dict, list[dict], str]:
     plan = json.loads((directory / "plan.json").read_text())
     expected = {method["name"] for method in plan["methods"]}
+    reference = BASELINE if BASELINE in expected else plan["methods"][0]["name"]
     rows, missing = [], []
     for case in plan["cases"]:
         path = directory / "cases" / f"{case['index']:06d}.json"
@@ -44,17 +45,18 @@ def load_results(directory: Path) -> tuple[dict, list[dict]]:
         methods = {row["method"]: row for row in result["results"]}
         if result["case"] != case or methods.keys() != expected or len(result["results"]) != len(expected):
             raise ValueError(f"Result does not match the plan: {path}")
-        baseline = methods[BASELINE]["fits"]
+        baseline = methods[reference]["fits"]
         oracle = result["oracle"]
         for row in result["results"]:
             rows.append({**case, "rank": result["rank"], "true_support": str(result["true_support"]),
-                         **row, "baseline_fits": baseline, "delta_fits": row["fits"] - baseline,
+                         **row, "reference_method": reference, "baseline_fits": baseline,
+                         "delta_fits": row["fits"] - baseline,
                          "saving_pct": 100 * (baseline - row["fits"]) / baseline,
                          "oracle_best_aicc": oracle["best_aicc"] if oracle else None,
                          "oracle_tied_models": oracle["tied_models"] if oracle else None})
     if missing:
         raise ValueError(f"Missing {len(missing)} cases. First missing indices: {missing[:12]}")
-    return plan, rows
+    return plan, rows, reference
 
 
 def write_csv(path: Path, rows: list[dict]) -> None:
@@ -82,47 +84,57 @@ def format_pct(value: float) -> str:
     return f"{rounded:+.1f}%" if rounded else "0.0%"
 
 
-def make_figures(path: Path, methods: list[dict], rows: list[dict], by_method: dict) -> BytesIO:
+def make_figures(path: Path, methods: list[dict], rows: list[dict], by_method: dict,
+                 reference: str) -> BytesIO | None:
     groups = sorted({condition(row) for row in rows})
-    variants = [method for method in methods if method["name"] != BASELINE]
+    reference_method = next(method for method in methods if method["name"] == reference)
+    variants = [method for method in methods if method["name"] != reference]
+    backward_modes = [mode for mode in (True, False)
+                      if any(method["backward"] == mode for method in variants or [reference_method])]
+    styles = {}
+    handles = {}
+    for method in [reference_method, *variants]:
+        name, pruning = method["name"], method["pruning"]
+        style = {
+            "color": INK if name == reference else COLORS[pruning],
+            "ls": ":" if name == reference else "--" if method["larger_only"] else "-",
+            "marker": MARKERS[pruning],
+        }
+        styles[name] = style
+        label = f"{reference} (reference)" if name == reference else pruning.replace("off", "no pruning")
+        if name != reference and method["larger_only"]:
+            label += " (larger only)"
+        if label not in handles:
+            handles[label] = Line2D([], [], **style, label=label)
     plt.rcParams.update({"font.family": "DejaVu Sans", "font.size": 9, "axes.spines.top": False,
                          "axes.spines.right": False, "axes.labelcolor": INK, "text.color": INK,
                          "pdf.fonttype": 42})
     with PdfPages(path, metadata={"Title": "Synthetic search heuristic comparisons"}) as pdf:
         for features, snr in sorted({group[1:] for group in groups}):
-            fig, axes = plt.subplots(2, 2, figsize=(11, 8), sharex=True, sharey="row")
+            fig, axes = plt.subplots(2, len(backward_modes), figsize=(11, 8), squeeze=False,
+                                     sharex=True, sharey="row")
             fig.subplots_adjust(left=.10, right=.97, bottom=.11, top=.78, hspace=.35, wspace=.15)
             fig.text(.10, .955, "Model calibrations by true support size", fontsize=19, weight="bold")
             fig.text(.10, .915, f"{features} candidate parameters   /   SNR {snr:g}   /   Points show paired datasets; lines show medians.", color=MUTED)
-            handles = []
-            for method in [methods[0], *(m for m in variants if m["backward"])]:
-                pruning = method["pruning"]
-                style = ":" if method["name"] == BASELINE else "--" if method["larger_only"] else "-"
-                color = INK if method["name"] == BASELINE else COLORS[pruning]
-                label = "Backward only" if method["name"] == BASELINE else pruning.replace("off", "no pruning")
-                if method["larger_only"]:
-                    label += " (larger only)"
-                handles.append(Line2D([], [], color=color, marker=MARKERS[pruning], ls=style, label=label))
-            fig.legend(handles=handles, loc="upper left", bbox_to_anchor=(.09, .895), ncols=4, frameon=False)
+            fig.legend(handles=list(handles.values()), loc="upper left", bbox_to_anchor=(.09, .895),
+                       ncols=4, frameon=False)
             for row_index, design in enumerate(DESIGNS):
                 group = [row for row in rows if condition(row) == (design, features, snr)]
                 supports = sorted({row["support"] for row in group})
                 separation = min((b - a for a, b in zip(supports, supports[1:])), default=1) * .065
-                for col_index, backward in enumerate((True, False)):
+                for col_index, backward in enumerate(backward_modes):
                     ax = axes[row_index, col_index]
                     ax.set_title(f"{DESIGN_LABEL[design]}  /  Backward {'on' if backward else 'off'}", loc="left", fontweight="bold")
-                    panel = [methods[0], *(method for method in variants if method["backward"] == backward)]
+                    panel = [reference_method, *(method for method in variants if method["backward"] == backward)]
                     for index, method in enumerate(panel):
                         method_rows = [row for row in group if row["method"] == method["name"]]
                         offset = (index - (len(panel) - 1) / 2) * separation
-                        color = INK if index == 0 else COLORS[method["pruning"]]
-                        marker = MARKERS[method["pruning"]]
+                        style = styles[method["name"]]
                         ax.scatter([row["support"] + offset for row in method_rows], [row["fits"] for row in method_rows],
-                                   color=color, marker=marker, s=16, alpha=.22, linewidths=0)
+                                   color=style["color"], marker=style["marker"], s=16, alpha=.22, linewidths=0)
                         ax.plot([support + offset for support in supports],
                                 [median(row["fits"] for row in method_rows if row["support"] == support) for support in supports],
-                                color=color, ls=":" if index == 0 else "--" if method["larger_only"] else "-",
-                                marker=marker, markersize=4.5, linewidth=1.3)
+                                **style, markersize=4.5, linewidth=1.3)
                     ax.set_xticks(supports)
                     ax.grid(axis="y", color="#dce5e9", linewidth=.65)
                     ax.set_axisbelow(True)
@@ -131,9 +143,12 @@ def make_figures(path: Path, methods: list[dict], rows: list[dict], by_method: d
             pdf.savefig(fig)
             plt.close(fig)
 
+        if not variants:
+            return None
         values = np.array([[median_saving([row for row in by_method[method["name"]] if condition(row) == group])
                             for group in groups] for method in variants])
-        figure, ax = plt.subplots(figsize=(max(9, len(groups) * 1.03 + 2.0), 6.5), layout="constrained")
+        height = min(6.5, max(2.2, len(variants) * .4 + 1.2))
+        figure, ax = plt.subplots(figsize=(max(9, len(groups) * 1.03 + 2.0), height), layout="constrained")
         norm = TwoSlopeNorm(vmin=min(-1.0, values.min()), vcenter=0, vmax=max(1.0, values.max()))
         chart = ax.imshow(values, aspect="auto", cmap="BrBG", norm=norm)
         for y, row in enumerate(values):
@@ -143,7 +158,7 @@ def make_figures(path: Path, methods: list[dict], rows: list[dict], by_method: d
         ax.set_xticks(range(len(groups)), [f"{DESIGN_LABEL[d]}\n{p}p / SNR {s:g}" for d, p, s in groups])
         ax.set_yticks(range(len(variants)), [method["name"] for method in variants])
         ax.tick_params(length=0, labelsize=8)
-        ax.set_title("Median paired fit saving vs. backward only", fontsize=16, loc="left", pad=12, fontweight="bold")
+        ax.set_title(f"Median paired fit saving vs. {reference}", fontsize=16, loc="left", pad=12, fontweight="bold")
         ticks = [norm.vmin, norm.vmin / 2, 0, norm.vmax / 2, norm.vmax]
         bar = figure.colorbar(chart, ax=ax, fraction=.025, pad=.02, ticks=ticks, label="Fit saving (%)")
         bar.ax.set_yticklabels([f"{tick:.3g}" for tick in ticks])
@@ -155,11 +170,11 @@ def make_figures(path: Path, methods: list[dict], rows: list[dict], by_method: d
     return preview
 
 
-def make_report(path: Path, plan: dict, by_method: dict, preview: BytesIO) -> None:
+def make_report(path: Path, plan: dict, by_method: dict, preview: BytesIO | None, reference: str) -> None:
     cases = plan["cases"]
-    names = [method["name"] for method in plan["methods"] if method["name"] != BASELINE]
+    names = [method["name"] for method in plan["methods"] if method["name"] != reference]
     groups = sorted({condition(case) for case in cases})
-    baseline = by_method[BASELINE]
+    baseline = by_method[reference]
     oracle_count = sum(row["oracle_best_aicc"] is not None for row in baseline)
     styles = getSampleStyleSheet()
     styles.add(ParagraphStyle(name="Headline", fontName="Helvetica-Bold", fontSize=26, leading=31,
@@ -192,13 +207,14 @@ def make_report(path: Path, plan: dict, by_method: dict, preview: BytesIO) -> No
     def pooled(rows: list[dict]) -> float:
         return -100 * sum(row["delta_fits"] for row in rows) / sum(row["baseline_fits"] for row in rows)
 
+    agreement = "All methods agreed on the best AICc within numerical tolerance. " if names else ""
     story = [paragraph("EXPERIMENT RESULTS  /  EXHAUSTIVE MODEL SELECTION", "CaptionSmall"),
              paragraph("Exhaustive search on synthetic data", "Headline"),
-             paragraph(f"{len(cases)} paired datasets and {len(names) + 1} methods. "
-                       f"All methods agreed on the best AICc within numerical tolerance. "
+             paragraph(f"{len(cases)} datasets with {len(names) + 1} {'methods' if names else 'method'}. "
+                       f"{agreement}"
                        f"Every subset was separately scored in {oracle_count} of {len(cases)} cases."),
-             paragraph("Where the heuristics helped", "Section")]
-    design_rows = [["Design", "Lowest total fits", "Fits vs. baseline", "Fewer / same / more"]]
+             paragraph(f"Calibration counts vs. {reference}", "Section")]
+    design_rows = [["Design", "Lowest total fits", "Fits vs. reference", "Fewer / same / more"]]
     for design in DESIGNS:
         candidates = {name: [row for row in by_method[name] if row["design"] == design] for name in by_method}
         totals = {name: sum(row["fits"] for row in rows) for name, rows in candidates.items()}
@@ -216,22 +232,20 @@ def make_report(path: Path, plan: dict, by_method: dict, preview: BytesIO) -> No
     best_name = max(by_method, key=lambda name: pooled(by_method[name]))
     comparisons = [(median_saving([row for row in by_method[name] if condition(row) == group]), name, group)
                    for name in names for group in groups]
-    strong, weak = max(comparisons, key=lambda item: item[0]), min(comparisons, key=lambda item: item[0])
-    story.append(paragraph(f"<b>{best_name}</b> had the largest pooled saving, <b>{format_pct(pooled(by_method[best_name]))}</b>. "
-                           f"The condition-level medians ranged from <b>{format_pct(weak[0])}</b> for "
-                           f"<b>{weak[1]}</b> ({condition_label(weak[2])}) to <b>{format_pct(strong[0])}</b> "
-                           f"for <b>{strong[1]}</b> ({condition_label(strong[2])}). "
-                           "Positive values mean fewer fits than backward only."))
-    image = Image(preview)
-    scale = min(493 / image.imageWidth, 335 / image.imageHeight)
-    image.drawWidth, image.drawHeight = image.imageWidth * scale, image.imageHeight * scale
-    story.extend([image, paragraph("Each cell is the median of paired savings across support sizes and replicates. "
-                                   "B and N indicate whether backward search is enabled. The table reports wins and losses "
-                                   "for the first named method if total fits are tied.", "CaptionSmall"), PageBreak(),
-                  paragraph("METHOD COMPARISON  /  PAIRED WITHIN EACH DATASET", "CaptionSmall"),
-                  paragraph("Where each method gained or lost", "Headline"),
-                  paragraph("Pooled saving compares total fits. The median gives each dataset equal weight. "
-                            "The strongest and weakest conditions use median paired savings within each condition.")])
+    if comparisons:
+        strong, weak = max(comparisons, key=lambda item: item[0]), min(comparisons, key=lambda item: item[0])
+        story.append(paragraph(f"<b>{best_name}</b> had the largest pooled saving, <b>{format_pct(pooled(by_method[best_name]))}</b>. "
+                               f"The condition-level medians ranged from <b>{format_pct(weak[0])}</b> for "
+                               f"<b>{weak[1]}</b> ({condition_label(weak[2])}) to <b>{format_pct(strong[0])}</b> "
+                               f"for <b>{strong[1]}</b> ({condition_label(strong[2])}). "
+                               f"Positive values mean fewer fits than {reference}."))
+    if preview is not None:
+        image = Image(preview)
+        scale = min(493 / image.imageWidth, 335 / image.imageHeight)
+        image.drawWidth, image.drawHeight = image.imageWidth * scale, image.imageHeight * scale
+        story.extend([image, paragraph("Each cell is the median of paired savings across support sizes and replicates. "
+                                       "B and N indicate whether backward search is enabled. The table reports wins and losses "
+                                       "for the first named method if total fits are tied.", "CaptionSmall")])
     detail = [["Method", "Pooled", "Median", "Win/Tie/Loss", "Strongest condition", "Weakest condition"]]
     for name in names:
         rows = by_method[name]
@@ -243,9 +257,15 @@ def make_report(path: Path, plan: dict, by_method: dict, preview: BytesIO) -> No
                        f"{wins}/{len(rows) - wins - losses}/{losses}",
                        paragraph(f"{condition_label(high[1])}<br/>{format_pct(high[0])}", "Cell"),
                        paragraph(f"{condition_label(low[1])}<br/>{format_pct(low[0])}", "Cell")])
-    story.extend([table(detail, [95, 45, 44, 61, 125, 125]), Spacer(1, 10),
-                  paragraph("A win means fewer fits on the same dataset. Larger-only starts pruning only when the current model has more parameters than the best model so far. All experimental methods include forward searching.", "CaptionSmall"),
-                  PageBreak(), paragraph("BENCHMARK PROTOCOL", "CaptionSmall"), paragraph("How to read the results", "Headline")])
+    if names:
+        story.extend([PageBreak(), paragraph("METHOD COMPARISON  /  PAIRED WITHIN EACH DATASET", "CaptionSmall"),
+                      paragraph("Where each method gained or lost", "Headline"),
+                      paragraph("Pooled saving compares total fits. The median gives each dataset equal weight. "
+                                "The strongest and weakest conditions use median paired savings within each condition."),
+                      table(detail, [95, 45, 44, 61, 125, 125]), Spacer(1, 10),
+                      paragraph(f"A win means fewer fits than {reference} on the same dataset. Larger-only starts pruning "
+                                "only when the current model has more parameters than the best model so far.", "CaptionSmall")])
+    story.extend([PageBreak(), paragraph("BENCHMARK PROTOCOL", "CaptionSmall"), paragraph("How to read the results", "Headline")])
     settings = cases[0]
     features = ", ".join(str(value) for value in sorted({case["features"] for case in cases}))
     supports = ", ".join(str(value) for value in sorted({case["support"] for case in cases}))
@@ -260,8 +280,8 @@ def make_report(path: Path, plan: dict, by_method: dict, preview: BytesIO) -> No
          "A rank-deficient fit can have several equivalent supports, so the comparison checks the optimal criterion value."),
         ("Search rules", f"All methods use the package's linear fit and AICc. Ordered forward pruning uses {settings['saliency']} "
          "saliency from the smallest fitted proper supermodel, with the full model ordering the remaining parameters. "
-         "One-step pruning fits every unseen immediate supermodel. The backward-only baseline includes exhaustive fallback "
-         "and AICc bounds, with backward deletion as its sole heuristic. The bound combines the calibrated supermodel's "
+         "One-step pruning fits every unseen immediate supermodel. All methods use exhaustive fallback and AICc bounds. "
+         "The bound combines the calibrated supermodel's "
          "twice negative log likelihood with the AICc penalty for the target submodel size."),
         ("Counting and validation", "The number of distinct calibrations is counted independently for each method. "
          "A shared deterministic cache reduces benchmark computation. The figures compare calibration counts. "
@@ -269,8 +289,6 @@ def make_report(path: Path, plan: dict, by_method: dict, preview: BytesIO) -> No
     ]
     for title, body in protocol:
         story.extend([paragraph(title, "Section"), paragraph(body)])
-    if oracle_count < len(cases):
-        story.append(paragraph("The remaining cases were checked for agreement across methods. Use a higher verification limit to score every subset there as well."))
     rank_rows = [["Design", "Candidate columns", "Realized rank", "Cases with tied optima"]]
     for design, width in sorted({(row["design"], row["features"]) for row in baseline}):
         selected = [row for row in baseline if (row["design"], row["features"]) == (design, width)]
@@ -297,15 +315,15 @@ def main() -> None:
     parser.add_argument("--output-dir", type=Path)
     args = parser.parse_args()
     try:
-        plan, rows = load_results(args.directory)
+        plan, rows, reference = load_results(args.directory)
     except (ValueError, OSError) as exc:
         parser.exit(1, f"{exc}\n")
     output = args.output_dir or args.directory / "report"
     output.mkdir(parents=True, exist_ok=True)
     write_csv(output / "results.csv", rows)
     by_method = {method["name"]: [row for row in rows if row["method"] == method["name"]] for method in plan["methods"]}
-    preview = make_figures(output / "calibration_comparison.pdf", plan["methods"], rows, by_method)
-    make_report(output / "synthetic_search_report.pdf", plan, by_method, preview)
+    preview = make_figures(output / "calibration_comparison.pdf", plan["methods"], rows, by_method, reference)
+    make_report(output / "synthetic_search_report.pdf", plan, by_method, preview, reference)
     print(f"Wrote results, figures, and summary to {output}")
 
 

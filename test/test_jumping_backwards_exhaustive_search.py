@@ -23,6 +23,10 @@ class ScoredModel(SalientModelBase):
         return [(index, 1 / self.n_params) for index in self.parameter_indices_free]
 
 
+class AICcModel(ScoredModel):
+    n_data = 100
+
+
 class PackedSearchTests(unittest.TestCase):
     def test_aicc_bounds_count_an_always_fitted_parameter(self):
         class ModelWithBasalRate(ScoredModel):
@@ -72,28 +76,7 @@ class PackedSearchTests(unittest.TestCase):
         self.assertEqual(list(space._remaining_at_size(0, witness, 9, 9)), [])
         self.assertIn((1 << 19) | ((1 << 8) - 1), space)
 
-    def test_inverse_jump_requires_a_pending_proper_submodel(self):
-        scores = {f"M_{mask:04b}": 1.5 * (4 - bin(mask).count("1")) for mask in range(16)}
-        for has_pending_child in (True, False):
-            with self.subTest(has_pending_child=has_pending_child):
-                visits = []
-                full = ScoredModel("M_1111")
-                full.fit(scores=scores, visits=visits)
-                result = ModelSelectionResult()
-                result["M_1111"] = 8.0
-                result["M_0000"] = 12.0
-                result["M_0010"] = None
-                if not has_pending_child:
-                    result["M_0001"] = None
-
-                result, _ = jumping_backwards_exhaustive_search(
-                    full, result=result, scores=scores, visits=visits,
-                )
-                after_jump = visits[visits.index("M_1100") + 1]
-                self.assertEqual(after_jump == "M_0011", has_pending_child)
-                self.assertIsNotNone(result["M_0011"])
-
-    def test_inverse_can_have_a_pending_descendant_below_its_children(self):
+    def test_pending_submodel_check_reaches_below_immediate_children(self):
         space = _CandidateSpace(3)
         space.discard(0b100)
         space.discard(0b010)
@@ -101,28 +84,79 @@ class PackedSearchTests(unittest.TestCase):
         space.discard(0)
         self.assertFalse(space.has_pending_submodels(0b110))
 
-    def test_inverse_checks_small_submodels_first(self):
+    def test_pending_submodel_check_starts_at_the_smallest_size(self):
         space = _CandidateSpace(5)
-        inverse = 0b11110
+        mask = 0b11110
         with patch.object(space, "_remaining_at_size", wraps=space._remaining_at_size) as visit:
-            self.assertTrue(space.has_pending_submodels(inverse))
-        visit.assert_called_once_with(0, inverse, 0, 0)
+            self.assertTrue(space.has_pending_submodels(mask))
+        visit.assert_called_once_with(0, mask, 0, 0)
 
-    def test_inverse_jump_uses_the_best_fit_after_all_jump_children(self):
-        weights = (3.0, 3.0, 0.2, 1.1, 1.1)
+    def test_search_follows_the_best_new_deletion_even_when_its_score_is_worse(self):
+        weights = ((8, 1.5), (4, 1.2), (2, 1.8), (1, 1.7))
         scores = {
-            f"M_{mask:05b}": sum(
-                (weight for index, weight in enumerate(weights) if not mask & (16 >> index)), 0.0
-            )
+            f"M_{mask:04b}": sum((cost for bit, cost in weights if not mask & bit), 0.0)
+            for mask in range(16)
+        }
+        visits = []
+        result, _ = jumping_backwards_exhaustive_search(
+            ScoredModel("M_1111"), scores=scores, visits=visits,
+        )
+
+        # M_1011 has the lowest score among the deletions. Its children come next after the jump.
+        self.assertEqual(visits[7:10], ["M_0011", "M_1001", "M_1010"])
+        self.assertEqual(result.get_best_model(), ("M_1111", 8.0))
+
+    def test_forward_pruning_extends_until_the_bound_stops_reaching_current_size(self):
+        # Losing every parameter in a group incurs its cost.
+        weights = ((0b11101, 1.5), (0b00111, 0.5), (0b10010, 0.5))
+        scores = {
+            f"M_{mask:05b}": sum((cost for group, cost in weights if not mask & group), 0.0)
             for mask in range(32)
         }
         visits = []
         result, _ = jumping_backwards_exhaustive_search(
             ScoredModel("M_11111"), scores=scores, visits=visits,
         )
-        self.assertEqual(visits[6:10], ["M_10000", "M_11000", "M_11100", "M_00111"])
-        self.assertLess(result["M_11000"], result["M_10000"])
-        self.assertLess(result["M_11000"], result["M_11100"])
+
+        first_extension = visits.index("M_00101")
+        self.assertEqual(visits[first_extension:first_extension + 2], ["M_00101", "M_00111"])
+        self.assertNotIn("M_00011", visits)  # No pending submodels.
+        self.assertNotIn("M_10011", visits)  # An earlier bound stopped this chain.
+        self.assertEqual(result.get_best_model(), ("M_10000", 3.0))
+
+    def test_forward_pruning_uses_the_smallest_fitted_supermodel_ranking(self):
+        class RankedModel(ScoredModel):
+            def get_submodel_saliencies(self, *, saliency):
+                assert saliency == "hessian"
+                values = (5, 4, 3, 2, 1) if self.id == "M_11111" else (1, 2, 3, 4, 5)
+                return [(index, values[index]) for index in self.parameter_indices_free]
+
+        weights = ((0b11100, 0.25), (0b00011, 0.5), (0b01100, 0.75), (0b11000, 1.5))
+        scores = {
+            f"M_{mask:05b}": sum((cost for group, cost in weights if not mask & group), 0.0)
+            for mask in range(32)
+        }
+        visits = []
+        jumping_backwards_exhaustive_search(
+            RankedModel("M_11111"), saliency="hessian", scores=scores, visits=visits,
+        )
+
+        # The ranking of M_10111 adds 00010 to M_10100 before 00001.
+        start = visits.index("M_10100")
+        self.assertEqual(visits[start + 1:start + 3], ["M_00100", "M_10110"])
+
+    def test_aicc_prunes_empty_model_only_when_it_cannot_win(self):
+        for penalty, expect_empty_fit in ((10.0, False), (0.25, True)):
+            with self.subTest(penalty=penalty):
+                scores = {"M_11": 0.0, "M_10": 0.0, "M_01": penalty, "M_00": penalty}
+                visits = []
+                result, _ = jumping_backwards_exhaustive_search(
+                    AICcModel("M_11"), criterion=AIC_c(), scores=scores, visits=visits,
+                )
+
+                self.assertIn("M_01", visits)
+                self.assertEqual("M_00" in visits, expect_empty_fit)
+                self.assertEqual(result.get_best_model()[0], "M_00" if expect_empty_fit else "M_10")
 
     def test_sparse_search_matches_brute_force_without_duplicate_fits(self):
         weights = {0: 3.0, 2: 0.2, 3: 0.3, 5: 4.0}

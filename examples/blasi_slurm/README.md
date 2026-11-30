@@ -22,7 +22,7 @@ sbatch --cpus-per-task=4 --mem=4G examples/blasi_slurm/search.sbatch \
     --output /shared/project/blasi/full
 ```
 
-`BlasiModel` fits steady-state log residuals with pyPESTO and ranks motif multipliers by `max(H_ii, 0) * abs(log10(multiplier_i))`. Use `--saliency coefficient` to rank by absolute log10 multiplier. The shared basal rate is fitted in every model and is included in ModelSelector's AICc. An omitted motif multiplier is fixed to one.
+`BlasiModel` fits steady-sta--set-upstream origin jumping_backward_searchte log residuals with pyPESTO and ranks motif multipliers by `max(H_ii, 0) * abs(log10(multiplier_i))`. Use `--saliency coefficient` to rank by absolute log10 multiplier. The shared basal rate is fitted in every model and is included in ModelSelector's AICc. An omitted motif multiplier is fixed to one.
 
 Each completed fit appends its model ID, AICc score, and named `log10_parameters` to `fits.tsv`. The JSON parameter column contains the fitted motif multipliers and shared basal rate at the best fit. Each value is in log10 coordinates. Omitted motif multipliers are fixed to one.
 
