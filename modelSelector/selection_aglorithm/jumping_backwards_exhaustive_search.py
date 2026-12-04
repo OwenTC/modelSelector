@@ -173,9 +173,7 @@ def jumping_backwards_exhaustive_search(
         # The criterion includes parameters fitted in every model. Mask sizes
         # count only the parameters whose inclusion can change.
         threshold = best_score
-        if isinstance(criterion, AIC_c):
-            # Leave numerically tied AICc candidates eligible, as in the benchmark.
-            threshold += max(1e-8, 1e-12 * abs(best_score))
+        threshold += max(1e-8, 1e-12 * abs(best_score))
         depth = _get_n_parameters_to_delete(threshold, score, size + always_fitted, n_data, criterion)
         if depth <= previous:
             return

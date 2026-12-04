@@ -1,16 +1,29 @@
 """Check criterion scoring and shared fits in the synthetic benchmark."""
 
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import numpy as np
 
-from benchmark import DESIGNS, METHODS_BY_NAME, generate_data, run_case, tolerance
+from benchmark import DESIGNS, METHODS_BY_NAME, Fit, Search, generate_data, run_case, tolerance
 from modelSelector.criterion import AIC, AIC_c, BIC, Mallows_Cp
 from modelSelector.model import LinearRegressionModel
 
 
 class SyntheticSearchBenchmarkTests(unittest.TestCase):
+    def test_exact_ties_keep_the_first_best_model(self):
+        calibrations = MagicMock(p=3, full=0b111, penalties=[(0, 2, 4, 6)])
+        scores = {0b111: 12.0, 0b110: 10.0, 0b101: 10.0, 0b001: 10.0, 0b010: 9.0}
+        calibrations.__getitem__.side_effect = lambda mask: Fit((scores[mask],), ())
+        search = Search(calibrations, METHODS_BY_NAME["B-reverse"], 0)
+        search.fit(0b111, "initial")
+        search.fit(0b110, "backward")
+        search.fit(0b101, "backward")
+        search.fit(0b001, "forward_search")
+        self.assertEqual((search.best, search.best_score), (0b110, 10.0))
+        search.fit(0b010, "forward_search")
+        self.assertEqual((search.best, search.best_score), (0b010, 9.0))
+
     def test_pairwise_predictors_are_distinct_sums_and_rank_deficient(self):
         for width in (4, 5, 6, 8, 16, 32):
             with self.subTest(width=width):

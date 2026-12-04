@@ -179,7 +179,8 @@ class Search:
         self.pending.discard(mask)
         self.counts[phase] += 1
         score = fit.scores[self.criterion_index]
-        if (score, size(mask), mask) < (self.best_score, size(self.best), self.best):
+        # Match ModelSelectionResult: an exact tie keeps the first model fitted.
+        if score < self.best_score:
             self.best, self.best_score = mask, score
             for fitted_mask in self.fitted:
                 self.exclude(fitted_mask)
