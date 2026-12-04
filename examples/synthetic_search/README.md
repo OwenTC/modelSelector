@@ -13,7 +13,9 @@ python -m examples.synthetic_search.benchmark plan runs/synthetic-search
 sbatch --array=0-287%32 examples/synthetic_search/benchmark.sbatch runs/synthetic-search
 ```
 
-Use the array bounds printed by `plan` if you change the settings. The default plan has 288 tasks and runs all 15 methods. Each task runs the selected methods on one dataset and writes one result file atomically. You can resubmit missing tasks or the whole array. Workers skip completed cases. Set `PYTHON` to the path of a cluster Python environment if it differs from the `python` on your path. Supply any account, partition, and time overrides required by your site to `sbatch`.
+Use the array bounds printed by `plan` if you change the settings. The default plan has 288 tasks and runs all 15 methods. Each task generates one dataset, runs the selected methods for AICc, AIC, BIC, and Mallows' Cp, and writes one result file atomically. You can resubmit missing tasks or the whole array. Workers skip completed cases. Set `PYTHON` to the path of a cluster Python environment if it differs from the `python` on your path. Supply any account, partition, and time overrides required by your site to `sbatch`.
+
+Use a new run directory for the sums-only design. The report can still read completed older runs. To finish a partial run with the previous pairwise design, use the code version that created its plan.
 
 ## Use all even support sizes
 
@@ -42,11 +44,11 @@ After the tasks complete, generate the plots, report, and CSV.
 python -m examples.synthetic_search.report runs/synthetic-search
 ```
 
-The output is under `runs/synthetic-search/report`. `calibration_comparison.pdf` plots counts by true support size and shows paired differences against the baseline. `synthetic_search_report.pdf` summarizes gains and losses by method and condition. `results.csv` contains per-case fits, fit counts by search phase, best AICc, and the exhaustive check where enabled. The report command checks that all planned cases have finished.
+The output is under `runs/synthetic-search/report`. `calibration_comparison.pdf` has separate count and paired-savings plots for each criterion. `synthetic_search_report.pdf` summarizes gains and losses by method and condition within each criterion. `results.csv` has one row per dataset, criterion, and method, with fit counts, the best score, and the exhaustive check where enabled. Mallows' Cp is labeled `Cp` in the CSV. The report command checks that all planned cases have finished.
 
 ## Run locally
 
-The example results supplied with this benchmark use this 96-case plan.
+The earlier example results used this 96-case grid with the previous pairwise generator. These commands rerun the grid with sums-only predictors.
 
 ```bash
 python -m examples.synthetic_search.benchmark plan runs/synthetic-local \
@@ -60,7 +62,7 @@ python -m examples.synthetic_search.report runs/synthetic-local
 
 ## What is compared
 
-The backward-only baseline fits the full model, runs backward deletion, and examines remaining unexcluded models in descending size. All methods use the same AICc pruning bounds and exhaustive fallback. The 14 experimental variants always run forward searching from the empty mask in descending saliency order. The experimental options are crossed as follows.
+The backward-only baseline fits the full model, runs backward deletion, and examines remaining unexcluded models in descending size. Within each criterion, all methods use the same pruning bounds and exhaustive fallback. The 14 experimental variants always run forward searching from the empty mask in descending saliency order. The experimental options are crossed as follows.
 
 | Option | Settings |
 | --- | --- |
@@ -72,6 +74,6 @@ The method IDs start with `B` for backward search on and `N` for backward search
 
 ## Data and verification
 
-The identifiable generator uses the notebook's centered orthogonal design. The rank-deficient generator samples columns from a smaller orthogonal basis and its pairwise sums, then checks the realized rank. Both use random unit-coefficient supports and centered noise projected off the basis span and scaled to the requested SNR. The benchmark uses the package's linear model, Hessian saliency by default, and `AIC_c` with the number of selected columns as the model parameter count. These controlled designs test structural identifiability under the notebook's noise construction.
+The identifiable generator uses the notebook's centered orthogonal design. Every predictor in the rank-deficient design is the sum of two distinct orthogonal basis variables. The generator samples pairs without replacement and checks the realized rank. This design requires at least four features. Both designs use random unit-coefficient supports and centered noise projected off the basis span and scaled to the requested SNR. The benchmark uses the package's linear model and all four criterion implementations, with Hessian saliency by default. Parameter counts are the number of selected columns. Mallows' Cp uses the full model fitted to that dataset as its reference. These controlled designs test structural identifiability under the notebook's noise construction.
 
-Each method starts from its own search state and sees a model's score only when it calibrates that model. The worker shares deterministic fits for computational efficiency. The reported quantity is distinct calibrations per method. At or below `--verify-up-to` (12 by default), the worker separately enumerates every subset, including the empty model, and compares the minimum AICc with every method. Larger cases are checked for agreement among the methods. Numerically tied optimal scores are accepted, including when different supports span the same signal.
+Each method starts from its own search state for each criterion and sees a model's score only when it calibrates that model. The worker shares deterministic fits across methods and criteria for computational efficiency. Reported counts are distinct calibrations per method and criterion. At or below `--verify-up-to` (12 by default), the worker enumerates every subset, including the empty model, and compares each criterion's minimum with every method. Larger cases are checked for agreement among methods within each criterion. Numerically tied optimal scores are accepted, including when different supports span the same signal.

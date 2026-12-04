@@ -10,17 +10,19 @@ import json
 import math
 from pathlib import Path
 from tempfile import NamedTemporaryFile
-from types import SimpleNamespace
 
 import numpy as np
 
-from modelSelector.criterion import AIC_c
+from modelSelector.criterion import AIC, AIC_c, BIC, Mallows_Cp
 from modelSelector.model import LinearRegressionModel
 from modelSelector.selection_aglorithm.jumping_backwards_exhaustive_search import _CandidateSpace
 
 
 DESIGNS = ("identifiable", "pairwise-sums")
 BASELINE = "backward-only"
+CRITERIA = ("AICc", "AIC", "BIC", "Cp")
+CRITERION_LABELS = {"AICc": "AICc", "AIC": "AIC", "BIC": "BIC", "Cp": "Mallows' Cp"}
+SUMS_ONLY_PLAN_VERSION = 3
 
 
 @dataclass(frozen=True)
@@ -54,17 +56,21 @@ def generate_data(case: dict) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     n, p, support_size = (case[name] for name in ("observations", "features", "support"))
     dependent = case["design"] == "pairwise-sums"
     rng = np.random.default_rng([case["seed"], int(dependent), p, support_size, case["replicate"]])
-    # Keep the number of columns matched across designs and force a rank deficit.
-    rank = max(2, (p + 1) // 2) if dependent else p
-    if dependent and rank * (rank + 1) // 2 < p:
-        rank += 1
-    draws = rng.normal(size=(n, rank))
+    basis_size = p
+    if dependent:
+        if p < 4:
+            raise ValueError("A rank-deficient design of distinct pairwise sums needs at least four features")
+        basis_size = (p + 1) // 2
+        while basis_size * (basis_size - 1) // 2 < p:
+            basis_size += 1
+    draws = rng.normal(size=(n, basis_size))
     basis, _ = np.linalg.qr(draws - draws.mean(axis=0))
     base = np.sqrt(n) * basis
     x = base
     if dependent:
-        sums = [base[:, i] + base[:, j] for i, j in combinations(range(rank), 2)]
-        pool = np.column_stack([base, *sums])
+        # With four columns, a four-cycle preserves a linear dependency.
+        pairs = product(range(2), range(2, 4)) if p == 4 else combinations(range(basis_size), 2)
+        pool = np.column_stack([base[:, i] + base[:, j] for i, j in pairs])
         x = pool[:, rng.choice(pool.shape[1], p, replace=False)]
     support = np.sort(rng.choice(p, support_size, replace=False))
     signal = x[:, support].sum(axis=1)
@@ -77,47 +83,66 @@ def generate_data(case: dict) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
 
 @dataclass(frozen=True)
 class Fit:
-    score: float
-    twice_nll: float
+    scores: tuple[float, ...]
     ranking: tuple[int, ...]
 
 
 class Calibrations:
-    """Cache deterministic fits across methods, revealing each only when requested."""
+    """Cache deterministic fits across methods and criteria."""
 
-    def __init__(self, x: np.ndarray, y: np.ndarray, saliency: str):
+    def __init__(self, x: np.ndarray, y: np.ndarray, saliency: str, criteria=CRITERIA):
         self.x, self.y, self.saliency = x, y, saliency
         self.n, self.p = x.shape
         self.full = (1 << self.p) - 1
         self.bits = tuple(1 << index for index in reversed(range(self.p)))
-        self.criterion = AIC_c()
-        self.penalties = [self.criterion(SimpleNamespace(nll=0.0, n_params=k, n_data=self.n))
-                          for k in range(self.p + 1)]
-        self.cache: dict[int, Fit] = {}
+        full_model = self.fit_model(self.full)
+        calculators = {"AICc": AIC_c(), "AIC": AIC(), "BIC": BIC()}
+        if "Cp" in criteria:
+            if not math.isfinite(full_model.rss) or full_model.rss <= 0:
+                raise ValueError("Mallows' Cp requires a positive finite full-model RSS")
+            calculators["Cp"] = Mallows_Cp(full_model)
+        self.criteria = tuple(calculators[name] for name in criteria)
+
+        zero_loss = LinearRegressionModel("M_")
+        zero_loss.nll = zero_loss.rss = 0.0
+        zero_loss.n_data = self.n
+        self.penalties = [[] for _ in self.criteria]
+        for k in range(self.p + 1):
+            zero_loss.n_params = k
+            for criterion, penalties in zip(self.criteria, self.penalties):
+                penalties.append(float(criterion(zero_loss)))
+        self.cache = {self.full: self.summarize_fit(full_model)}
 
     def model_id(self, mask: int) -> str:
         return f"M_{mask:0{self.p}b}"
 
+    def fit_model(self, mask: int) -> LinearRegressionModel:
+        model = LinearRegressionModel(self.model_id(mask))
+        model.fit(data_x=self.x, data_y=self.y)
+        return model
+
+    def summarize_fit(self, model: LinearRegressionModel) -> Fit:
+        ranked = sorted(model.get_submodel_saliencies(saliency=self.saliency),
+                        key=lambda item: item[1], reverse=True)
+        scores = tuple(float(criterion(model)) for criterion in self.criteria)
+        if not all(map(math.isfinite, scores)):
+            raise ValueError(f"Nonfinite criterion for {model.id}")
+        return Fit(scores, tuple(self.bits[index] for index, _ in ranked))
+
     def __getitem__(self, mask: int) -> Fit:
         if mask not in self.cache:
-            model = LinearRegressionModel(self.model_id(mask))
-            model.fit(data_x=self.x, data_y=self.y)
-            ranked = sorted(model.get_submodel_saliencies(saliency=self.saliency),
-                            key=lambda item: item[1], reverse=True)
-            fit = Fit(float(self.criterion(model)), float(2 * model.nll),
-                      tuple(self.bits[index] for index, _ in ranked))
-            if not math.isfinite(fit.score):
-                raise ValueError(f"Nonfinite criterion for {model.id}")
-            self.cache[mask] = fit
+            self.cache[mask] = self.summarize_fit(self.fit_model(mask))
         return self.cache[mask]
 
 
 class Search:
     """Run one heuristic with its own fitted and remaining candidates."""
 
-    def __init__(self, calibrations: Calibrations, method: Method):
+    def __init__(self, calibrations: Calibrations, method: Method, criterion_index: int):
         self.calibrations = calibrations
         self.method = method
+        self.criterion_index = criterion_index
+        self.penalties = calibrations.penalties[criterion_index]
         self.pending = _CandidateSpace(calibrations.p)
         self.fitted: dict[int, Fit] = {}
         self.depth: Counter[int] = Counter()
@@ -126,8 +151,12 @@ class Search:
         self.best_score = math.inf
 
     def excludes_size(self, mask: int, target_size: int) -> bool:
-        lower_bound = self.fitted[mask].twice_nll + self.calibrations.penalties[target_size]
+        # Optimal NLL and RSS can only get worse as parameters are fixed.
+        lower_bound = self.score(mask) - self.penalties[size(mask)] + self.penalties[target_size]
         return lower_bound > self.best_score + tolerance(self.best_score)
+
+    def score(self, mask: int) -> float:
+        return self.fitted[mask].scores[self.criterion_index]
 
     def exclude(self, mask: int) -> None:
         count = size(mask)
@@ -149,8 +178,9 @@ class Search:
         self.fitted[mask] = fit
         self.pending.discard(mask)
         self.counts[phase] += 1
-        if (fit.score, size(mask), mask) < (self.best_score, size(self.best), self.best):
-            self.best, self.best_score = mask, fit.score
+        score = fit.scores[self.criterion_index]
+        if (score, size(mask), mask) < (self.best_score, size(self.best), self.best):
+            self.best, self.best_score = mask, score
             for fitted_mask in self.fitted:
                 self.exclude(fitted_mask)
         else:
@@ -206,7 +236,7 @@ class Search:
             if self.method.pruning != "off":
                 self.forward_prune(current)
             if children:
-                current = min(children, key=lambda mask: (self.fitted[mask].score, mask))
+                current = min(children, key=lambda mask: (self.score(mask), mask))
                 continue
             next_mask = next(remaining, None)
             if next_mask is None:
@@ -217,7 +247,7 @@ class Search:
             "method": self.method.name,
             "fits": len(self.fitted),
             "best_model": self.calibrations.model_id(self.best),
-            "best_aicc": self.best_score,
+            "best_score": self.best_score,
             **{phase: self.counts[phase] for phase in
                ("initial", "backward", "forward_search", "forward_pruning", "exhaustive")},
         }
@@ -238,8 +268,8 @@ def atomic_json(path: Path, value: dict) -> None:
 def plan(args: argparse.Namespace) -> None:
     if args.seed < 0 or args.replicates < 1 or args.verify_up_to < 0:
         raise ValueError("Use a nonnegative seed and verification limit, and at least one replicate")
-    if min(args.features) < 3 or max(args.features) + 1 >= args.observations:
-        raise ValueError("Each feature count must be at least 3 and below observations minus one")
+    if min(args.features) < 4 or max(args.features) + 1 >= args.observations:
+        raise ValueError("Each feature count must be at least 4 and below observations minus one")
     if not args.even_supports and (min(args.support) < 1 or max(args.support) > min(args.features)):
         raise ValueError("Support sizes must be positive and fit every feature count")
     if any(not math.isfinite(snr) or snr <= 0 for snr in args.snr):
@@ -258,7 +288,8 @@ def plan(args: argparse.Namespace) -> None:
                           observations=args.observations, seed=args.seed, replicate=replicate,
                           verify=features <= args.verify_up_to, saliency=args.saliency))
     methods = [METHODS_BY_NAME[name] for name in dict.fromkeys(args.methods)] if args.methods else METHODS
-    manifest = {"version": 1, "methods": [asdict(method) for method in methods], "cases": cases}
+    manifest = {"version": SUMS_ONLY_PLAN_VERSION, "criteria": list(CRITERIA),
+                "methods": [asdict(method) for method in methods], "cases": cases}
     args.directory.mkdir(parents=True, exist_ok=True)
     (args.directory / "cases").mkdir(exist_ok=True)
     path = args.directory / "plan.json"
@@ -268,28 +299,33 @@ def plan(args: argparse.Namespace) -> None:
     print(f"{len(cases)} paired cases. Slurm array bounds: 0-{len(cases) - 1}")
 
 
-def run_case(case: dict, methods: list[Method]) -> dict:
+def run_case(case: dict, methods: list[Method], criteria=CRITERIA) -> dict:
     x, y, support = generate_data(case)
     rank = int(np.linalg.matrix_rank(x))
     if (rank == case["features"]) != (case["design"] == "identifiable"):
         raise RuntimeError(f"Unexpected design rank for case {case['index']}: {rank}")
-    fits = Calibrations(x, y, case["saliency"])
-    results = [Search(fits, method).run() for method in methods]
-    oracle = None
-    if case["verify"]:
-        scores = [fits[mask].score for mask in range(fits.full + 1)]
-        best = min(scores)
-        oracle = {"best_aicc": best, "tied_models": sum(abs(score - best) <= tolerance(best) for score in scores)}
-    reference = oracle["best_aicc"] if oracle else min(row["best_aicc"] for row in results)
-    for row in results:
-        if abs(row["best_aicc"] - reference) > tolerance(reference):
-            raise RuntimeError(f"Case {case['index']} method {row['method']} missed best AICc {reference:.12g}")
-    return {"case": case, "rank": rank, "true_support": support.tolist(), "oracle": oracle, "results": results}
+    fits = Calibrations(x, y, case["saliency"], criteria)
+    results, oracles = [], {}
+    for index, name in enumerate(criteria):
+        rows = [dict(criterion=name, **Search(fits, method, index).run()) for method in methods]
+        best = min(row["best_score"] for row in rows)
+        oracle = None
+        if case["verify"]:
+            scores = [fits[mask].scores[index] for mask in range(fits.full + 1)]
+            best = min(scores)
+            oracle = {"best_score": best, "tied_models": sum(abs(score - best) <= tolerance(best) for score in scores)}
+        for row in rows:
+            if abs(row["best_score"] - best) > tolerance(best):
+                raise RuntimeError(f"Case {case['index']} method {row['method']} missed best {name} {best:.12g}")
+        oracles[name] = oracle
+        results.extend(rows)
+    return {"case": case, "rank": rank, "true_support": support.tolist(), "oracles": oracles, "results": results}
 
 
 def run(args: argparse.Namespace) -> None:
     manifest = json.loads((args.directory / "plan.json").read_text())
     methods = [Method(**entry) for entry in manifest["methods"]]
+    criteria = manifest.get("criteria", ["AICc"])
     cases = manifest["cases"]
     if args.case is not None:
         if not 0 <= args.case < len(cases):
@@ -300,7 +336,19 @@ def run(args: argparse.Namespace) -> None:
         if path.exists():
             print(f"Case {case['index']} already complete", flush=True)
             continue
-        atomic_json(path, run_case(case, methods))
+        if case["design"] == "pairwise-sums" and manifest.get("version", 1) < SUMS_ONLY_PLAN_VERSION:
+            raise ValueError("This plan uses the previous pairwise design. Create a new plan in a fresh directory.")
+        result = run_case(case, methods, criteria)
+        if "criteria" not in manifest:
+            # Keep resumed AICc-only plans compatible with their existing shards.
+            oracle = result.pop("oracles")["AICc"]
+            if oracle:
+                oracle["best_aicc"] = oracle.pop("best_score")
+            result["oracle"] = oracle
+            for row in result["results"]:
+                row.pop("criterion")
+                row["best_aicc"] = row.pop("best_score")
+        atomic_json(path, result)
         print(f"Case {case['index']} complete", flush=True)
 
 
